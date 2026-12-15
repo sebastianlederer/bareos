@@ -110,6 +110,13 @@ def get_snap_access_node(name):
     return f"bqmp-snac-{name}"
 
 
+def get_bitmap_name(timestamp):
+    if timestamp is None:
+        return "none"
+    else:
+        return f"bqmp-{timestamp}"
+
+
 def create_snapshot_image(uid, name, path, size):
     file = get_snap_path(uid, name, path)
     args = ["/usr/bin/qemu-img", "create", "-f", "qcow2", file, str(size)]
@@ -132,7 +139,7 @@ class VirtualDisk:
         self.backing_file = None
         self.requires_full = False
 
-    def parse_json(self, r):
+    def parse_json(self, r, last_ts):
         nodename = r["node-name"]
         self.upper_node = nodename
 
@@ -153,7 +160,7 @@ class VirtualDisk:
             self.bitmaps = r["dirty-bitmaps"]
             for b in self.bitmaps:
                 if "name" in b:
-                    if b["name"] == "bqmp-bitmap":
+                    if b["name"] == get_bitmap_name(last_ts):
                         bitmap = b
                         self.has_bitmap = True
                         break
@@ -183,7 +190,8 @@ class VirtualDisk:
 class BQMPFacade:
 
     def __init__(
-        self, selected_disks, snapshot_path, qmp_socket, qga_socket=None, debug=False
+        self, incremental, selected_disks, snapshot_path, new_ts, last_ts,
+        qmp_socket, qga_socket=None, debug=False
     ):
         self.qmp_socket = qmp_socket
         self.qga_socket = qga_socket
@@ -194,10 +202,12 @@ class BQMPFacade:
         self.nbd_ipaddr = "127.0.0.1"
         self.nbd_port = "10789"
         self.quiesce = True
-        self.incremental = False
+        self.incremental = incremental
         self.selected_disks = selected_disks
         self.virtual_disks = {}
         self.snapshot_path = snapshot_path
+        self.new_ts =  new_ts
+        self.last_ts = last_ts
         self.terminating = False
         self.shutdown_event = asyncio.Event()
 
@@ -266,32 +276,32 @@ class BQMPFacade:
         os.unlink(get_snap_path(self.nbd_port, vdisk.disk_name, self.snapshot_path))
 
     def _add_snap_action(self, vdisk, actions, incremental=False):
-        # For incremental backups, clear the bitmap so next time all
-        # changes are visible from the point in time the snapshot
-        # was taken.
-        # Also add a temporary bitmap which will track new changes
-        # that occur during the backup. It will be merged with
-        # the incremental bitmap after the backup is complete.
-        if not incremental:
-            actions.append(
-                {
-                    "type": "block-dirty-bitmap-clear",
-                    "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap"},
-                }
-            )
+        # The last bitmap tracks all changes since the last completed
+        # backup. It will be disabled  at the start of the backup so
+        # that it does not track the changes that occur while the backup
+        # is running.
+        # The new bitmap will track all changes since the start
+        # of this backup.
+        # The new bitmap was already created in setup_bitmap(),
+        # so we clear it here inside the transaction.
+        new_bitmap_name = get_bitmap_name(self.new_ts)
+        last_bitmap_name = get_bitmap_name(self.last_ts)
 
         actions.append(
             {
-                "type": "block-dirty-bitmap-disable",
-                "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap"},
+                "type": "block-dirty-bitmap-clear",
+                "data": {"node": vdisk.lower_node, "name": new_bitmap_name},
             }
         )
-        actions.append(
-            {
-                "type": "block-dirty-bitmap-add",
-                "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap-tmp"},
-            }
-        )
+
+        if incremental:
+            actions.append(
+                {
+                    "type": "block-dirty-bitmap-disable",
+                    "data": {"node": vdisk.lower_node, "name": last_bitmap_name},
+                }
+            )
+
         actions.append(
             {
                 "type": "blockdev-backup",
@@ -308,27 +318,31 @@ class BQMPFacade:
             }
         )
 
-    async def add_snapshot_export(self, devicename):
+    async def add_snapshot_export(self, vdisk):
+        new_bitmap_name = get_bitmap_name(self.new_ts)
+        last_bitmap_name = get_bitmap_name(self.last_ts)
         await self.qmp_execute(
             "blockdev-add",
             {
                 "driver": "snapshot-access",
-                "node-name": get_snap_access_node(devicename),
-                "file": get_cbw_node(devicename),
+                "node-name": get_snap_access_node(vdisk.disk_name),
+                "file": get_cbw_node(vdisk.disk_name),
             },
         )
 
-        await self.qmp_execute(
-            "block-export-add",
-            {
-                "id": get_snap_access_node(devicename),
+        args = {
+                "id": get_snap_access_node(vdisk.disk_name),
                 "type": "nbd",
-                "node-name": get_snap_access_node(devicename),
-                "name": get_snap_node(devicename),
-                "writable": False,
-                "bitmaps": [{"node": get_node_name(devicename), "name": "bqmp-bitmap"}],
-            },
-        )
+                "node-name": get_snap_access_node(vdisk.disk_name),
+                "name": get_snap_node(vdisk.disk_name),
+                "writable": False
+            }
+
+        if self.incremental:
+            args["bitmaps"] = [{"node": vdisk.lower_node,
+                                "name": last_bitmap_name}]
+
+        await self.qmp_execute("block-export-add", args)
 
     async def remove_snapshot_export(self, devicename):
         try:
@@ -347,97 +361,73 @@ class BQMPFacade:
         )
 
     async def rollback_bitmap(self, vdisk):
+        new_bitmap_name = get_bitmap_name(self.new_ts)
+        last_bitmap_name = get_bitmap_name(self.last_ts)
+
+        if not self.incremental:
+            args = {
+                "actions": [
+                    {
+                        "type": "block-dirty-bitmap-remove",
+                        "data": {"node": vdisk.lower_node, "name": new_bitmap_name},
+                    },
+                ]
+            }
+        else:
+            args = {
+                "actions": [
+                    {
+                        "type": "block-dirty-bitmap-merge",
+                        "data": {
+                            "node": vdisk.lower_node,
+                            "target": last_bitmap_name,
+                            "bitmaps": [new_bitmap_name],
+                        },
+                    },
+                    {
+                        "type": "block-dirty-bitmap-enable",
+                        "data": {"node": vdisk.lower_node, "name": last_bitmap_name},
+                    },
+                    {
+                        "type": "block-dirty-bitmap-remove",
+                        "data": {"node": vdisk.lower_node, "name": new_bitmap_name},
+                    },
+                ]
+            }
+        await self.qmp_execute("transaction", args)
+
+    async def finalize_bitmaps(self, vdisk):
+        # With the new bitmap naming scheme,
+        # we do not merge bitmaps, we just remove the old
+        # bitmap.
+
+        # Nothing to be done for full backups, we
+        # just leave the new bitmap active, all other
+        # bitmaps have already been deleted.
+        if not self.incremental:
+            return
+
+        new_bitmap_name = get_bitmap_name(self.new_ts)
+        last_bitmap_name = get_bitmap_name(self.last_ts)
         args = {
             "actions": [
                 {
-                    "type": "block-dirty-bitmap-enable",
-                    "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap"},
-                },
-                {
-                    "type": "block-dirty-bitmap-merge",
-                    "data": {
-                        "node": vdisk.upper_node,
-                        "target": "bqmp-bitmap",
-                        "bitmaps": ["bqmp-bitmap-tmp"],
-                    },
-                },
-                {
                     "type": "block-dirty-bitmap-remove",
-                    "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap-tmp"},
+                    "data": {"node": vdisk.lower_node, "name": last_bitmap_name},
                 },
             ]
         }
         await self.qmp_execute("transaction", args)
-
-    async def merge_bitmaps(self, vdisk):
-        args = {
-            "actions": [
-                {
-                    "type": "block-dirty-bitmap-clear",
-                    "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap"},
-                },
-                {
-                    "type": "block-dirty-bitmap-enable",
-                    "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap"},
-                },
-                {
-                    "type": "block-dirty-bitmap-merge",
-                    "data": {
-                        "node": vdisk.upper_node,
-                        "target": "bqmp-bitmap",
-                        "bitmaps": ["bqmp-bitmap-tmp"],
-                    },
-                },
-                {
-                    "type": "block-dirty-bitmap-remove",
-                    "data": {"node": vdisk.upper_node, "name": "bqmp-bitmap-tmp"},
-                },
-            ]
-        }
-        await self.qmp_execute("transaction", args)
-
-    def _add_full_action(self, srcnode, targetnode, actions):
-        actions.append(
-            {
-                "type": "block-dirty-bitmap-clear",
-                "data": {"node": srcnode, "name": "bqmp-bitmap"},
-            }
-        )
-        actions.append(
-            {
-                "type": "blockdev-backup",
-                "data": {
-                    "device": srcnode,
-                    "target": targetnode,
-                    "sync": "full",
-                    "on-cbw-error": "break-snapshot",
-                    "job-id": "backup-" + targetnode,
-                },
-            }
-        )
-
-    def _add_incr_action(self, srcnode, targetnode, actions):
-        actions.append(
-            {
-                "type": "blockdev-backup",
-                "data": {
-                    "device": srcnode,
-                    "target": targetnode,
-                    "sync": "incremental",
-                    "on-cbw-error": "break-snapshot",
-                    "bitmap": "bqmp-bitmap",
-                    "job-id": "backup-" + targetnode,
-                },
-            }
-        )
 
     async def start_snapshot_backup(self, incremental=False):
         args = {"actions": []}
 
         for diskname in self.selected_disks:
             vdisk = self.virtual_disks[diskname]
+            if not incremental:
+                await self.remove_bitmaps(vdisk)
             await self.add_snapshot_image(vdisk)
-            await self.setup_bitmap(vdisk.upper_node)
+            await self.setup_bitmap(vdisk)
             self._add_snap_action(vdisk, args["actions"], incremental)
 
         if self.debug:
@@ -457,17 +447,18 @@ class BQMPFacade:
         index = 0
         for d in self.selected_disks:
             vdisk = self.virtual_disks[d]
-            await self.add_snapshot_export(vdisk.disk_name)
+            await self.add_snapshot_export(vdisk)
             export = (get_snap_export_name(vdisk.disk_name), vdisk.size)
             nbd_addr = ("127.0.0.1", self.nbd_port)
             if incremental and vdisk.requires_full:
+                print(self.virtual_disks)
                 self._warn_full_disk_fallback(vdisk)
             disk_incremental = incremental and not vdisk.requires_full
             await proxmox_qmp_nbd.read_nbd_image(
                 index,
                 export,
                 nbd_addr,
-                "bqmp-bitmap",
+                get_bitmap_name(self.last_ts),
                 backing_store,
                 self.listener,
                 self.shutdown_event,
@@ -510,7 +501,7 @@ class BQMPFacade:
         # transaction?
         for d in self.selected_disks:
             vdisk = self.virtual_disks[d]
-            await self.merge_bitmaps(vdisk)
+            await self.finalize_bitmaps(vdisk)
 
     async def abort_snapshot_backup(self):
         for d in self.selected_disks:
@@ -603,45 +594,52 @@ class BQMPFacade:
         return self.virtual_disks[get_disk_name(nodename)]
 
     async def add_bitmap(self, nodename, persistent):
+        bitmap_name = get_bitmap_name(self.new_ts)
         result = await self.qmp_execute(
             "block-dirty-bitmap-add",
-            {"node": nodename, "name": "bqmp-bitmap", "persistent": persistent},
+            {"node": nodename, "name": bitmap_name, "persistent": persistent},
         )
 
-    async def setup_bitmap(self, nodename):
-        disk = self.get_virtual_disk(nodename)
-
-        if disk.has_bitmap and not disk.is_consistent:
-            await self.remove_bitmap(nodename)
-            disk.has_bitmap = False
+    async def setup_bitmap(self, disk):
+        lower_disk = self.get_virtual_node(disk.lower_node)
+        if lower_disk.has_bitmap and not lower_disk.is_consistent:
+            await self.remove_bitmaps(disk)
+            lower_disk.has_bitmap = False
             disk.requires_full = True
             if self.debug:
-                print(f"{nodename} has inconsistent bitmap, removing it")
-        if not disk.has_bitmap:
+                print(f"{disk.disk_name} has inconsistent bitmap, removing it")
+        if not lower_disk.has_bitmap:
             if self.debug:
-                print(f"{nodename} has no bitmap, adding it")
-            try:
-                await self.add_bitmap(nodename, True)
-            except qemu.qmp.qmp_client.ExecuteError as e:
-                if str(e).endswith("Operation not supported"):
-                    await self.add_bitmap(nodename, False)
-                else:
-                    raise e
-
+                print(f"{disk.disk_name} has no bitmap, adding it")
             disk.requires_full = True
 
-    async def clear_bitmap(self, nodename):
-        disk = self.get_virtual_node(nodename)
-        if not disk.has_bitmap:
-            await self.setup_bitmap(nodename)
-        else:
+        # we always add the new bitmap
+        try:
+            await self.add_bitmap(disk.lower_node, True)
+        except qemu.qmp.qmp_client.ExecuteError as e:
+            if str(e).endswith("Operation not supported"):
+                if self.debug:
+                    print(str(e))
+                await self.add_bitmap(disk.lower_node, False)
+            else:
+                raise e
+
+    async def remove_bitmaps(self, vdisk):
+        lower_node = vdisk.lower_node
+        vdisk = self.get_virtual_node(vdisk.lower_node)
+        bitmap_names = [b["name"] for b in vdisk.bitmaps if b["name"].startswith("bqmp")]
+        if self.debug:
+            print("bitmaps to remove:", bitmap_names)
+
+        for bitmap_name in bitmap_names:
             result = await self.qmp_execute(
-                "block-dirty-bitmap-clear", {"node": nodename, "name": "bqmp-bitmap"}
+                "block-dirty-bitmap-remove", {"node": lower_node, "name": bitmap_name}
             )
 
-    async def remove_bitmap(self, nodename):
+    async def clear_bitmap(self, nodename):
+        bitmap_name = get_bitmap_name(self.new_ts)
         result = await self.qmp_execute(
-            "block-dirty-bitmap-remove", {"node": nodename, "name": "bqmp-bitmap"}
+            "block-dirty-bitmap-clear", {"node": nodename, "name": bitmap_name }
         )
 
     async def remove_temp_bitmap(self, nodename):
@@ -720,7 +718,7 @@ class BQMPFacade:
 
         return is_consistent
 
-    async def query_virtual_disks(self, force=False):
+    async def query_virtual_disks(self, force=False, strict=True):
         if not force and len(self.virtual_disks) > 0:
             return
 
@@ -729,42 +727,21 @@ class BQMPFacade:
         for r in result:
             if "node-name" in r:
                 vdisk = VirtualDisk()
-                vdisk.parse_json(r)
+                vdisk.parse_json(r, self.last_ts)
                 self.virtual_disks[vdisk.disk_name] = vdisk
-        # print("virtual_disks:", self.virtual_disks)
+                if strict:
+                    self.check_bitmap_sequence(vdisk)
 
-    async def query_dirty_bitmaps(self, lower_nodes):
-        result = await self.qmp.execute("query-named-block-nodes")
-        drive_node = None
-        has_bitmap = True
-        is_consistent = True
-
-        for r in result:
-            if r["node-name"] in lower_nodes:
-                if self.debug:
-                    print(json.dumps(r, indent=2))
-                if "dirty-bitmaps" in r:
-                    bitmap = None
-                    bitmaps = r["dirty-bitmaps"]
-                    for b in bitmaps:
-                        if b["name"] == "bqmp-bitmap":
-                            bitmap = b
-                            break
-                    if bitmap is not None:
-                        if "inconsistent" in bitmap:
-                            if bitmap["inconsistent"] == True:
-                                is_consistent = False
-                                if self.debug:
-                                    print(
-                                        "invalid bitmap", json.dumps(bitmap, indent=2)
-                                    )
-                                break
-                    else:
-                        has_bitmap = False
-                else:
-                    has_bitmap = False
-
-        return (has_bitmap, is_consistent)
+    def check_bitmap_sequence(self, vdisk):
+        bqmp_bitmaps = [ b for b in vdisk.bitmaps if b["name"].startswith("bqmp") ]
+        if len(bqmp_bitmaps) == 0:
+            return
+        if len(bqmp_bitmaps) > 1:
+            raise Exception("invalid bitmap sequence, please run a Full backup")
+        for b in bqmp_bitmaps:
+            print(b["name"], self.last_ts)
+            if b["name"] != get_bitmap_name(self.last_ts):
+                raise Exception("invalid bitmap sequence, please run a Full backup")
 
     async def test_query_block(self):
         result = await self.qmp.execute("query-block", {})
@@ -784,7 +761,8 @@ class BQMPFacade:
         has_bitmaps, is_consistent = await self.query_dirty_bitmaps(lower_nodes)
         print(f"has_bitmaps: {has_bitmaps} is_consistent: {is_consistent}")
 
-    async def run_snapshot_backup(self, store_path, incremental=False):
+    async def run_snapshot_backup(self, store_path, new_ts, last_ts,
+        incremental=False):
         self.listener = qemu.qmp.EventListener(
             (
                 "BLOCK_JOB_COMPLETED",
@@ -811,7 +789,11 @@ class BQMPFacade:
         backing_store.next()
         try:
             await self.start_snapshot_backup(incremental)
-            await self.pull_snapshot_blocks(backing_store, incremental)
+            try:
+                await self.pull_snapshot_blocks(backing_store, incremental)
+            except Exception as e:
+                print(str(e))
+                raise
             await self.check_snapshot_jobs()
             await self.end_snapshot_backup()
         except Exception as e:
@@ -884,9 +866,12 @@ async def cleanup(bqmp):
 
 
 async def main(
-    qmp_path, qga_path, devicenames, cmd, store_path, imgrestore_path, snapshot_path
+    qmp_path, qga_path, devicenames, cmd, store_path, imgrestore_path, snapshot_path,
+    new_ts, last_ts
 ):
-    debug = False
+    incremental = (cmd == CMD_INCR)
+
+    debug = True
     if cmd == CMD_CLEANUP:
         debug = True
 
@@ -913,7 +898,8 @@ async def main(
         )
         return
 
-    bqmp = BQMPFacade(devicenames, snapshot_path, qmp_path, qga_path, debug=debug)
+    bqmp = BQMPFacade(incremental, devicenames, snapshot_path, new_ts, last_ts,
+        qmp_path, qga_path, debug=debug)
 
     try:
         await bqmp.connect()
@@ -926,18 +912,7 @@ async def main(
     except:
         pass
 
-    nbd_targets = []
-    devices = []
-    for devicename in devicenames:
-        upper_device_node = "drive-" + devicename
-        lower_node, size = await bqmp.find_drive_node(upper_device_node)
-        if lower_node is None:
-            raise Exception(f"virtual disk {devicename} not found")
-        devices.append((devicename, lower_node, upper_device_node))
-        if cmd == CMD_RESTORE:
-            nbd_targets.append((get_restore_target(devicename), size))
-        else:
-            nbd_targets.append((get_backup_target(devicename), size))
+    await bqmp.query_virtual_disks(strict=(cmd==CMD_INCR))
 
     if cmd in [CMD_CLEANUP, CMD_RESET]:
         await bqmp.test_query_block()
@@ -946,17 +921,16 @@ async def main(
         # await bqmp.test_query_nodes()
         await bqmp.test_query_jobs()
         if cmd == CMD_RESET:
-            for name, devicenode, upper_node in devices:
+            for name in devicenames:
                 try:
-                    await bqmp.remove_bitmap(upper_node)
+                    await bqmp.remove_bitmaps(bqmp.get_virtual_disk(name))
                 except:
+                    raise
                     pass
         await cleanup(bqmp)
 
     elif cmd in [CMD_BACKUP, CMD_INCR]:
         # doing a backup
-        incremental = cmd == CMD_INCR
-
         # cleanup in case of an unclean job shutdown
         await cleanup(bqmp)
 
@@ -971,7 +945,7 @@ async def main(
         loop = asyncio.get_running_loop()
         for s in [signal.SIGINT, signal.SIGPIPE, signal.SIGTERM, signal.SIGALRM]:
             loop.add_signal_handler(s, signal_cleanup, s, loop, None, bqmp)
-        await bqmp.run_snapshot_backup(store_path, incremental)
+        await bqmp.run_snapshot_backup(store_path, new_ts, last_ts, incremental)
     else:
         logger.warn("internal error, invalid command")
     try:
@@ -1030,7 +1004,8 @@ async def run_nbd_server(port, path, nbd_targets, incr):
 
 
 async def main_wrapper(
-    qmp_path, qga_path, devicenames, cmd, store_path, imgrestore_path, snapshot_path
+    qmp_path, qga_path, devicenames, cmd, store_path, imgrestore_path, snapshot_path,
+    new_ts, last_ts
 ):
     try:
         await main(
@@ -1041,9 +1016,11 @@ async def main_wrapper(
             store_path,
             imgrestore_path,
             snapshot_path,
+            new_ts,
+            last_ts
         )
     except Exception as e:
-        # raise e # for debugging
+        raise e # for debugging
         log(str(e))
         sys.exit(3)
 
@@ -1067,6 +1044,8 @@ if __name__ == "__main__":
     store_path = None
     imgrestore_path = None
     snapshot_path = "/var/lib/bareos"
+    last_ts = None
+    new_ts = None
 
     if len(sys.argv) > 5:
         store_path = sys.argv[5]
@@ -1074,6 +1053,10 @@ if __name__ == "__main__":
         imgrestore_path = sys.argv[6]
     if len(sys.argv) > 7:
         snapshot_path = sys.argv[7]
+    if len(sys.argv) > 8:
+        new_ts = sys.argv[8]
+    if len(sys.argv) > 9:
+        last_ts = sys.argv[9]
 
     if command == "restore":
         op = CMD_RESTORE
@@ -1099,7 +1082,8 @@ if __name__ == "__main__":
     count = 0
     asyncio.run(
         main_wrapper(
-            qmp_path, qga_path, disks, op, store_path, imgrestore_path, snapshot_path
+            qmp_path, qga_path, disks, op, store_path, imgrestore_path, snapshot_path,
+            new_ts, last_ts
         )
     )
     if unclean_shutdown:

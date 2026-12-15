@@ -748,7 +748,7 @@ async def read_nbd_image(
     has_dirty = nbdconn.can_meta_context(dirty_context)
     has_alloc = nbdconn.can_meta_context(BASE_CONTEXT)
     disk_size = nbdconn.get_size()
-    # log(f"connected to {export}, reported size {disk_size}, expected size {export[1]}")
+    #log(f"connected to {export}, reported size {disk_size}, expected size {export[1]}")
 
     offset = 0
     QUERY_STEP = 1 * 1024 * 1024 * 1024
@@ -767,21 +767,23 @@ async def read_nbd_image(
 
             descr = ""
             if metacontext == BASE_CONTEXT:
-                # if is_zero:
-                #    descr += "Z"
-                # log(f"BASE_CONTEXT {curr} {length} {flags} {descr}")
+                #if is_zero:
+                #   descr += "Z"
+                #log(f"BASE_CONTEXT {curr} {length} {flags} {descr}")
                 block_map[curr] = (length, flags)
             elif metacontext == dirty_context:
-                # if is_dirty:
+                #if is_dirty:
                 #    descr += "D"
-                # log(f"DIRTY_CONTEXT {curr} {length} {flags} {descr}")
+                #log(f"DIRTY_CONTEXT {curr} {length} {flags} {descr}")
                 dirty_map[curr] = (length, flags)
             curr += length
-
     while offset < disk_size:
         query_len = min(QUERY_STEP, disk_size - offset)
         nbdconn.block_status(query_len, offset, status_callback)
         offset += query_len
+
+    if len(dirty_map) == 0:
+        dirty_map[0] = (disk_size, 0)
 
     for offset in dirty_map:
         length, flags = dirty_map[offset]
@@ -844,7 +846,7 @@ def find_alloc_at(block_map, target_offset, max_end):
 
 
 def read_nbd_range(nbdconn, offset, length, drv_index, backing_store):
-    # log(f"read_nbd_range {offset},{length}")
+    log(f"read_nbd_range {offset},{length}")
     MAX_CHUNK_SIZE = 32 * 1024 * 1024
     curr = offset
     end = offset + length

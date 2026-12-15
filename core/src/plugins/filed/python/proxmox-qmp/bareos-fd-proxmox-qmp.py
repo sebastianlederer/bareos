@@ -438,6 +438,9 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
         self.log_pipe = LogPipe()
         self.conf_backup_done = False
         self.conf_ro_done = False
+        self.ts_ro_done = False
+        self.backup_ts = None
+        self.last_ts = None
         self.conffile = None
         self.vmconfig = None
         self.vmconfig_first_ro = None
@@ -522,6 +525,14 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
         if not self._ga_is_running():
             qgapath = "none"
 
+        backup_ts = self.backup_ts
+        if backup_ts is None:
+            backup_ts = "-"
+
+        last_ts = self.last_ts
+        if last_ts is None:
+            last_ts = "-"
+
         return (
             os.path.join(
                 os.path.dirname(os.path.abspath(__file__)), "bareos-proxmox-qmp.py"
@@ -533,6 +544,8 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
             "-",
             imgrestore_path,
             self.options.snapshotpath,
+            backup_ts,
+            last_ts
         )
 
     def _read_vm_config(self):
@@ -679,6 +692,28 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
         self._lock_vm()
         return bareosfd.bRC_OK
 
+    def _start_ts_ro(self, savepkt):
+        """
+        Store a timestamp as a restore object.
+        This timestamp is used for dirty bitmap names.
+        """
+
+        tsdata = self._get_backup_ts()
+
+        savepkt.type = bareosfd.FT_RESTORE_FIRST
+        savepkt.fname = self._get_virtual_path() + str(self.options.guestid) + ".ts.ro"
+        savepkt.object_name = savepkt.fname
+        savepkt.object = bytearray(tsdata.encode("utf-8"))
+        savepkt.object_len = len(savepkt.object)
+        savepkt.object_index = 0
+        savepkt.statp = bareosfd.StatPacket()
+
+        bareosfd.DebugMessage(
+            100, f"creating restore object {savepkt.fname}\n"
+        )
+
+        return bareosfd.bRC_OK
+
     def _start_backup_config_ro(self, savepkt):
         """
         Store the VM config as a restore object.
@@ -783,6 +818,11 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
 
         return bareosfd.bRC_OK
 
+    def _end_ts_ro(self):
+        bareosfd.DebugMessage(100, "end_ts_ro() called\n")
+        self.ts_ro_done = True
+        return bareosfd.bRC_More
+
     def _end_config_ro(self):
         bareosfd.DebugMessage(100, "end_config_ro() called\n")
         self.conf_ro_done = True
@@ -793,19 +833,26 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
         self.conf_backup_done = True
         return bareosfd.bRC_More
 
+    def _get_backup_ts(self):
+        if self.backup_ts is None:
+            self.backup_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        return self.backup_ts
+
     def start_backup_file(self, savepkt):
         """
         Defines the file to backup and creates the savepkt.
         """
         bareosfd.DebugMessage(100, f"{__name__}:start_backup_file() called\n")
 
+        if not self.ts_ro_done:
+            return self._start_ts_ro(savepkt)
         if not self.conf_backup_done:
             return self._start_backup_config(savepkt)
 
         guest_id = self.options.guestid
 
         guest_name = str(guest_id)
-        backup_ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_ts = self._get_backup_ts()
         level = chr(self.level)
         write_started = True
 
@@ -1011,6 +1058,8 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
 
     def end_backup_file(self):
         """Called after all data was read"""
+        if not self.ts_ro_done:
+            return self._end_ts_ro()
         # if we have not created the restore object,
         # do that and return.
         if not self.conf_ro_done:
@@ -1054,6 +1103,14 @@ class BareosFdQmp(BareosFdPluginBaseclass.BareosFdPluginBaseclass):
         to distinguish which of them it is, because job type
         is "I" until the bEventStartBackupJob event
         """
+        ts_ro_suffix = ".ts.ro"
+        if rop.object_name.endswith(ts_ro_suffix):
+            self.last_ts = rop.object.decode()
+            bareosfd.DebugMessage(100,
+                f"got ts restore object {self.last_ts}\n"
+            )
+            return bareosfd.bRC_OK
+
         ro_suffix = ".conf.ro"
         if not rop.object_name.endswith(ro_suffix):
             bareosfd.JobMessage(
