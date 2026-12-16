@@ -25,7 +25,7 @@ import sys
 
 import qemu.qmp
 
-BITMAP_NAME = "bqmp-bitmap"
+BITMAP_PREFIX = "bqmp-"
 DISK_NODE_NAME = re.compile(r"drive-(?:scsi|virtio|efidisk|ide|sata)\d+")
 
 
@@ -50,8 +50,10 @@ def collect_bitmap_status(nodes, block_devices):
         if block_device.get("removable", False):
             continue
         inserted = block_device.get("inserted") or {}
-        node_name = inserted.get("node-name") or block_device.get("device")
-        if not isinstance(node_name, str) or not DISK_NODE_NAME.fullmatch(node_name):
+        child = inserted.get("children")[0]
+        disk_name = inserted.get("node-name")
+        node_name = child.get("node-name") or block_device.get("device")
+        if not isinstance(node_name, str):
             continue
 
         node = nodes_by_name.get(node_name, {})
@@ -59,16 +61,17 @@ def collect_bitmap_status(nodes, block_devices):
             (
                 item
                 for item in (node.get("dirty-bitmaps") or [])
-                if item.get("name") == BITMAP_NAME
+                if item.get("name").startswith(BITMAP_PREFIX)
             ),
             None,
         )
         inconsistent = bitmap.get("inconsistent", False) if bitmap else None
+        bitmap_name = bitmap.get("name") or "-"
         statuses.append(
             {
-                "disk": node_name[len("drive-") :],
+                "disk": disk_name[len("drive-") :],
                 "node": node_name,
-                "present": bitmap is not None,
+                "present": bitmap_name,
                 "consistent": not inconsistent if bitmap else None,
                 "recording": bitmap.get("recording") if bitmap else None,
                 "persistent": bitmap.get("persistent") if bitmap else None,
@@ -100,14 +103,9 @@ def format_status(statuses, vmid, socket_path):
         "DISK       NODE                 BITMAP         CONSISTENT  RECORDING  PERSISTENT",
     ]
     for status in statuses:
-        if not status["present"]:
-            bitmap_state = "MISSING"
-        elif not status["consistent"]:
-            bitmap_state = "INCONSISTENT"
-        else:
-            bitmap_state = "present"
+        bitmap_state = status["present"]
         lines.append(
-            f"{status['disk']:<10} {status['node']:<20} "
+            f"{status['disk']:<10} {status['node']:<32} "
             f"{bitmap_state:<14} "
             f"{display_value(status['consistent']):<11} "
             f"{display_value(status['recording']):<10} "

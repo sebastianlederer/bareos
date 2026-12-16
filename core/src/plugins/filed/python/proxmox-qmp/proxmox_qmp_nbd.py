@@ -777,6 +777,7 @@ async def read_nbd_image(
                 #log(f"DIRTY_CONTEXT {curr} {length} {flags} {descr}")
                 dirty_map[curr] = (length, flags)
             curr += length
+
     while offset < disk_size:
         query_len = min(QUERY_STEP, disk_size - offset)
         nbdconn.block_status(query_len, offset, status_callback)
@@ -831,8 +832,8 @@ async def read_nbd_image(
                         f"qemu block job {dev} failed: {event_type} {error}"
                     )
 
-            if shutdown_event.is_set():
-                break
+        if shutdown_event.is_set():
+            break
 
     nbdconn.shutdown()
 
@@ -846,7 +847,7 @@ def find_alloc_at(block_map, target_offset, max_end):
 
 
 def read_nbd_range(nbdconn, offset, length, drv_index, backing_store):
-    log(f"read_nbd_range {offset},{length}")
+    #log(f"read_nbd_range {offset},{length}")
     MAX_CHUNK_SIZE = 32 * 1024 * 1024
     curr = offset
     end = offset + length

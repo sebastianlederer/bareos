@@ -165,7 +165,7 @@ class VirtualDisk:
                         self.has_bitmap = True
                         break
                 else:
-                    print("wtf:", b)
+                    log("no name field in bitmap: " + str(b))
             if bitmap is not None:
                 self.is_consistent = True
                 if "inconsistent" in bitmap:
@@ -739,7 +739,6 @@ class BQMPFacade:
         if len(bqmp_bitmaps) > 1:
             raise Exception("invalid bitmap sequence, please run a Full backup")
         for b in bqmp_bitmaps:
-            print(b["name"], self.last_ts)
             if b["name"] != get_bitmap_name(self.last_ts):
                 raise Exception("invalid bitmap sequence, please run a Full backup")
 
@@ -789,11 +788,7 @@ class BQMPFacade:
         backing_store.next()
         try:
             await self.start_snapshot_backup(incremental)
-            try:
-                await self.pull_snapshot_blocks(backing_store, incremental)
-            except Exception as e:
-                print(str(e))
-                raise
+            await self.pull_snapshot_blocks(backing_store, incremental)
             await self.check_snapshot_jobs()
             await self.end_snapshot_backup()
         except Exception as e:
@@ -871,7 +866,7 @@ async def main(
 ):
     incremental = (cmd == CMD_INCR)
 
-    debug = True
+    debug = False
     if cmd == CMD_CLEANUP:
         debug = True
 
@@ -1020,7 +1015,7 @@ async def main_wrapper(
             last_ts
         )
     except Exception as e:
-        raise e # for debugging
+        #raise e # for debugging
         log(str(e))
         sys.exit(3)
 
