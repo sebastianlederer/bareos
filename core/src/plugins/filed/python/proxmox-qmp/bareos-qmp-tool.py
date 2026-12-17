@@ -65,6 +65,8 @@ def collect_bitmap_status(nodes, block_devices):
             ),
             None,
         )
+        if bitmap is None:
+            continue
         inconsistent = bitmap.get("inconsistent", False) if bitmap else None
         bitmap_name = bitmap.get("name") or "-"
         statuses.append(
